@@ -4,6 +4,7 @@ import asyncio
 import base64
 import json
 import logging
+import time
 import typing
 import uuid
 
@@ -11,6 +12,8 @@ import websockets
 from mitmproxy import addonmanager
 from mitmproxy import ctx
 from mitmproxy import http
+from mitmproxy.net.http import status_codes
+from mitmproxy.net.http import url
 
 
 class RemoteInterceptions:
@@ -158,6 +161,7 @@ class RemoteInterceptions:
                         message_set.request.http_version = (
                             flow.request.http_version if flow.request is not None else "HTTP/1.1"
                         )
+                    _sync_request_authority(message_set.request, flow.request)
                     flow.request = message_set.request
                 if message_set.response is not None:
                     if message_set.response.http_version == "RI/UNSET":
@@ -206,7 +210,23 @@ def _request_to_summary_json(request: http.Request) -> dict[str, object]:
     }
 
 
+def _sync_request_authority(request: http.Request, original_request: http.Request | None = None) -> None:
+    host = f"[{request.host}]" if ":" in request.host else request.host
+    authority = url.hostport(request.scheme, host, request.port) if request.host else ""
+    if request.is_http2 or (
+        original_request is not None and not original_request.is_http2 and original_request.authority
+    ):
+        request.authority = authority
+    elif original_request is not None and original_request.is_http2 and "Host" not in request.headers and authority:
+        request.headers.insert(0, "Host", authority)
+
+
 def _request_from_json(request_json: dict[str, object]) -> http.Request:
+    raw_http_version = typing.cast(str | None, request_json.get("http_version"))
+    raw_trailers = typing.cast(dict[str, list[str]] | None, request_json.get("trailers"))
+    raw_timestamp_start = typing.cast(float | None, request_json.get("timestamp_start"))
+    raw_timestamp_end = typing.cast(float | None, request_json.get("timestamp_end"))
+
     request = http.Request(
         host="",
         port=0,
@@ -214,21 +234,19 @@ def _request_from_json(request_json: dict[str, object]) -> http.Request:
         scheme=b"",
         authority=b"",
         path=b"",
-        http_version=typing.cast(
-            str,
-            request_json["http_version"] if request_json["http_version"] is not None else "RI/UNSET",
-        ).encode("utf-8", "surrogateescape"),
+        http_version=(raw_http_version if raw_http_version is not None else "RI/UNSET").encode(
+            "utf-8", "surrogateescape"
+        ),
         headers=_headers_from_json(typing.cast(dict[str, list[str]], request_json["headers"])),
         content=None,
-        trailers=_headers_from_json(typing.cast(dict[str, list[str]], request_json["trailers"]))
-        if request_json["trailers"] is not None
-        else None,
-        timestamp_start=typing.cast(float, request_json["timestamp_start"]),
-        timestamp_end=typing.cast(float, request_json["timestamp_end"]),
+        trailers=_headers_from_json(raw_trailers) if raw_trailers is not None else None,
+        timestamp_start=raw_timestamp_start if raw_timestamp_start is not None else time.time(),
+        timestamp_end=raw_timestamp_end,
     )
 
-    # Use the URL setter to set the host, port, scheme, authority and path.
+    # Use the URL setter to set the host, port, scheme and path, and sync authority for HTTP/2.
     request.url = typing.cast(str, request_json["url"])
+    _sync_request_authority(request)
     # Use the content setter to ensure that the content is encoded in accordance with the encoding headers.
     request.content = base64.b64decode(typing.cast(str, request_json["body"]))
 
@@ -256,20 +274,28 @@ def _response_to_summary_json(response: http.Response) -> dict[str, object]:
 
 
 def _response_from_json(response_json: dict[str, object]) -> http.Response:
+    raw_http_version = typing.cast(str | None, response_json.get("http_version"))
+    status_code = typing.cast(int, response_json["status_code"])
+    raw_reason = typing.cast(str | None, response_json.get("reason"))
+    if raw_reason is None:
+        reason = "" if raw_http_version in ("HTTP/2.0", None) else status_codes.RESPONSES.get(status_code, "")
+    else:
+        reason = raw_reason
+    raw_trailers = typing.cast(dict[str, list[str]] | None, response_json.get("trailers"))
+    raw_timestamp_start = typing.cast(float | None, response_json.get("timestamp_start"))
+    raw_timestamp_end = typing.cast(float | None, response_json.get("timestamp_end"))
+
     response = http.Response(
-        http_version=typing.cast(
-            str,
-            response_json["http_version"] if response_json["http_version"] is not None else "RI/UNSET",
-        ).encode("utf-8", "surrogateescape"),
-        status_code=typing.cast(int, response_json["status_code"]),
-        reason=typing.cast(str, response_json["reason"] or "").encode("ISO-8859-1"),
+        http_version=(raw_http_version if raw_http_version is not None else "RI/UNSET").encode(
+            "utf-8", "surrogateescape"
+        ),
+        status_code=status_code,
+        reason=reason.encode("ISO-8859-1"),
         headers=_headers_from_json(typing.cast(dict[str, list[str]], response_json["headers"])),
         content=None,
-        trailers=_headers_from_json(typing.cast(dict[str, list[str]], response_json["trailers"]))
-        if response_json["trailers"] is not None
-        else None,
-        timestamp_start=typing.cast(float, response_json["timestamp_start"]),
-        timestamp_end=typing.cast(float, response_json["timestamp_end"]),
+        trailers=_headers_from_json(raw_trailers) if raw_trailers is not None else None,
+        timestamp_start=raw_timestamp_start if raw_timestamp_start is not None else time.time(),
+        timestamp_end=raw_timestamp_end,
     )
 
     # Use the content setter to ensure that the content is encoded in accordance with the encoding headers.
